@@ -561,6 +561,8 @@ button:active { transform: scale(0.98); }
         <div class="state-box"><span class="state-label">Engine status</span><span class="state-value" id="mIcsEngine">&mdash;</span></div>
         <div class="state-box"><span class="state-label" id="mIcsNtzLabel">NTZ levels</span><span class="state-value" id="mIcsNtz">&mdash;</span></div>
         <div class="state-box"><span class="state-label">Entry TF</span><span class="state-value" id="mIcsEntryTf">&mdash;</span></div>
+        <div class="state-box"><span class="state-label">Active engine</span><span class="state-value" id="mIcsActive">&mdash;</span></div>
+        <div class="state-box"><span class="state-label">SL type</span><span class="state-value" id="mIcsSlType">&mdash;</span></div>
         <div class="state-box" id="mIcsTp1Box"><span class="state-label">TP1 (indication line)</span><span class="state-value" id="mIcsTp1">&mdash;</span></div>
         <div class="state-box" id="mIcsTp2Box"><span class="state-label">TP2 (structure target)</span><span class="state-value" id="mIcsTp2">&mdash;</span></div>
         <div class="state-box"><span class="state-label">Blocked signals</span><span class="state-value" id="mIcsBlocked">&mdash;</span></div>
@@ -788,23 +790,31 @@ button:active { transform: scale(0.98); }
       </div>
       <div class="row"><label>Max entries per cycle</label><input type="number" id="icsMaxEntries" value="2" step="1" min="1" max="10"></div>
       <div class="row"><label>SL type</label>
-        <select id="icsSlMode"><option value="pips" selected>Fixed pips</option><option value="wick">Sweep wick</option></select>
+        <select id="icsSlMode"><option value="pips" selected>Fixed pips</option><option value="wick">Sweep wick</option><option value="struct">Structure swing</option></select>
       </div>
       <div class="row" id="icsSlPipsRow"><label>Fixed SL (pips)</label><input type="number" id="icsSlPips" value="100" step="1" min="1"></div>
+      <div class="row" id="icsSlBufferRow"><label>SL buffer (pips)</label><input type="number" id="icsSlBuffer" value="0" step="1" min="0"></div>
       <div class="row"><label>TP1 action</label>
         <select id="icsTp1Action"><option value="be" selected>Breakeven only</option><option value="partial">Close X% + breakeven</option></select>
       </div>
       <div class="row" id="icsTp1PctRow"><label>Close at TP1 (%)</label><input type="number" id="icsTp1Pct" value="50" step="5" min="5" max="95"></div>
+      <div class="row"><label>At TP2</label>
+        <select id="icsAtTp2"><option value="close" selected>Close</option><option value="hold">Hold and trail</option></select>
+      </div>
       <div class="row"><label>Min R:R to TP1 (0 = off)</label><input type="number" id="icsMinRr" value="0" step="0.1" min="0"></div>
       <small class="hint">
         Its own model, tagged <b>GPSBOT-ICS</b>. When a structure TF body closes back <b>inside</b>
         the NTZ after the indication, a <b>sweep window</b> opens: a private copy of E1&ndash;E6 (same
         settings, but always on <b>session</b> levels) runs on this entry timeframe and takes the
-        normal engine signal in the cycle&rsquo;s direction only (the other side is logged as
-        BLOCKED), after a completed, not-yet-swept Asia / London / NY level <b>inside the NTZ</b> is
-        swept. One entry per move; a level is used once. The window closes at continuation, or
-        when the cycle ends. SL: fixed pips or the sweep wick. TP on the order = <b>TP2</b>, the
-        structure swing beyond the NTZ (no TP2, no trade). <b>TP1</b> = the indication line: the
+        normal engine signal in the cycle&rsquo;s direction only &mdash; <b>E1 on buy cycles, E4 on sell
+        cycles</b> (the other is logged as BLOCKED) &mdash; after a completed, not-yet-swept Asia /
+        London / NY level <b>inside the NTZ</b> is swept. One entry per sweep; a level is used once.
+        The window closes at continuation, or when the cycle ends. SL: fixed pips, the sweep wick,
+        or the <b>structure swing</b> (the NTZ low wick on buys / high wick on sells) &mdash; the wick
+        types plus the SL buffer; with Risk % sizing an entry whose size would fall below the
+        minimum lot is skipped, never rounded up. TP on the order = <b>TP2</b>, the structure swing
+        beyond the NTZ (no TP2, no trade); <b>Hold and trail</b> sends no TP and, at TP2, moves the
+        stop to TP1 and hands the trade to Auto Trailing. <b>TP1</b> = the indication line: the
         stop goes to breakeven + the Breakeven buffer when it is touched (optionally closing X%
         first). The normal engines are not affected &mdash; switch them off if you only want this mode.
       </small>
@@ -3831,14 +3841,16 @@ var icsState = null;      // { key, entries, blocked, maxLogged, lastEntry }
 var icsLastEntry = null;
 
 function buildIcsEngines() {
-  icsEngines = ENGINE_DEFS.map(function (def) {
+  // One engine per side in this mode: E1 on buy cycles, E4 on sell cycles (both on session
+  // levels). E2, E3, E5 and E6 do not run here; the normal engines are not affected.
+  icsEngines = ENGINE_DEFS.filter(function (def) { return def.id === 1 || def.id === 4; }).map(function (def) {
     var ec = Object.assign({}, cfg.engines[def.key] || {}, { refMethod: "session" });
     var e = newEngine(def, ec);
     e.ics = true;
     e.quiet = true;
     return e;
   });
-  icsCtx = { barIndex: 0, activeSession: null, lastTs: null, levels: [], replaying: true };
+  icsCtx = { barIndex: 0, activeSession: null, lastTs: null, levels: [], replaying: true, recovered: false };
   icsState = null;
 }
 
@@ -3899,9 +3911,41 @@ function processIcsBars() {
     currentBarLabel = save.label; currentBarDay = save.day;
     icsCtx.replaying = false;
   }
+  if (!icsCtx.recovered) { icsCtx.recovered = true; try { icsRecover(); } catch (e) {} }
+}
+
+// After a restart or refresh the mode's memory of what it traded is gone. GPSBOT-ICS trades
+// still open in the current window count against Max entries, and every level this window
+// has swept so far is treated as already traded — so the same sweep is never entered twice.
+function icsRecover() {
+  var w = icsWindow();
+  if (!w) return;
+  var open = enumerateOrders().filter(function (o) {
+    return o && !o.closeTime && isBotInstrument(o.instrumentId) && typeof o.comment === "string" &&
+           o.comment.indexOf(BOT_TAG + "-ICS") === 0;
+  });
+  if (!open.length) return;
+  var cs = icsCycleState(w.st), sell = w.dir === "sell";
+  cs.entries = Math.max(cs.entries, open.length);
+  icsCtx.levels.forEach(function (x) {
+    var ts = sell ? x.highSweptTs : x.lowSweptTs;
+    if (ts !== null && ts >= w.armTs) { if (sell) x.highUsed = true; else x.lowUsed = true; }
+  });
+  icsLog("Picked up " + open.length + " open GPSBOT-ICS trade(s) in this window: they count toward Max entries, and the " +
+         "levels already swept in this window are treated as traded.");
 }
 
 function icsClock() { return Date.now(); }
+// The lot size Risk % sizing gives for this stop, rounded DOWN, and the instrument minimum.
+function icsRiskLots(entry, sl) {
+  var instr = null;
+  try { instr = Framework.Instruments.get(cfg.instrumentId); } catch (e) {}
+  var eq = Framework.Account && Framework.Account.equity;
+  if (!instr || !instr.tickSize || !instr.tickValue || !(eq > 0) || !(Math.abs(entry - sl) > 0)) return null;
+  var raw = eq * (cfg.riskPct / 100) / (Math.abs(entry - sl) / instr.tickSize * instr.tickValue);
+  var step = instr.lotStep || 0.01;
+  return { lots: parseFloat((Math.floor(raw / step) * step).toFixed(8)), minLot: instr.minLot || step };
+}
 function icsLog(msg, cls) { log("[ICC SWEEP] " + msg, cls || "log-info"); }
 
 // A private engine fired. Decide whether it is a Correction Sweep entry.
@@ -3933,7 +3977,10 @@ function icsSignal(eng, bar, idx, ny) {
   var sweptTs = L ? (sell ? L.highSweptTs : L.lowSweptTs) : null;
   var what = (eng.s.ref_name || "session") + " session " + (sell ? "high " : "low ") + fmt(ref);
   if (!L || sweptTs === null) return;
-  if (sell ? L.highUsed : L.lowUsed) return;              // already traded off: one entry per level / move
+  if (sell ? L.highUsed : L.lowUsed) {                     // one entry per sweep: this level / move is used
+    icsLog("SKIPPED — sweep already traded (" + name + " off the " + what + ").");
+    return;
+  }
   if (sweptTs < w.armTs) {
     icsLog("SKIPPED — " + name + ": the " + what + " was swept before the window opened (not a fresh level).");
     return;
@@ -3953,10 +4000,30 @@ function icsSignal(eng, bar, idx, ny) {
   if (sell ? entry <= tp1 : entry >= tp1) { icsLog("SKIPPED — " + name + ": price " + fmt(entry) + " is already past TP1 " + fmt(tp1) + "."); return; }
   var pips = Math.max(1, cfg.icsSlPips || 100), pipSl = sell ? entry + pipsToPrice(pips) : entry - pipsToPrice(pips);
   var sl = pipSl, slHow = "fixed " + pips + " pips";
-  if (cfg.icsSlMode === "wick") {
-    var wk = sell ? eng.s.swing_high : eng.s.swing_low;
-    if (wk !== null && (sell ? wk > entry : wk < entry)) { sl = wk; slHow = "sweep wick"; }
-    else slHow = "fixed " + pips + " pips — the sweep wick is not beyond the entry";
+  var buf = pipsToPrice(Math.max(0, cfg.icsSlBuffer || 0)), bufTxt = cfg.icsSlBuffer > 0 ? " + " + cfg.icsSlBuffer + " pips buffer" : "";
+  if (cfg.icsSlMode === "wick" || cfg.icsSlMode === "struct") {
+    // Sweep wick: the sweep's extreme on the entry TF. Structure swing: the wick of the NTZ
+    // swing the cycle is built on (its low on buys, high on sells) — where the idea is
+    // proven wrong. Either is fixed at entry, beyond it by the buffer.
+    var isStruct = cfg.icsSlMode === "struct";
+    var base = isStruct ? (sell ? (st.lockHiWick !== undefined ? st.lockHiWick : st.lockHigh)
+                                : (st.lockLoWick !== undefined ? st.lockLoWick : st.lockLow))
+                        : (sell ? eng.s.swing_high : eng.s.swing_low);
+    var lv = base === null || base === undefined ? null : (sell ? base + buf : base - buf);
+    var kind = isStruct ? "structure swing (NTZ " + (sell ? "high" : "low") + " wick)" : "sweep wick";
+    if (lv !== null && (sell ? lv > entry : lv < entry)) { sl = lv; slHow = kind + bufTxt; }
+    else slHow = "fixed " + pips + " pips — the " + kind + " is not beyond the entry";
+  }
+  // Risk % sizing: a wide stop shrinks the lot size. Never round it UP to the minimum here —
+  // if the size the risk allows is below the minimum lot, the entry is skipped.
+  if (cfg.sizingMode === "risk") {
+    var rk = icsRiskLots(entry, sl);
+    if (rk && rk.lots < rk.minLot) {
+      icsLog("SKIPPED — " + (cfg.icsSlMode === "struct" ? "structure" : cfg.icsSlMode === "wick" ? "sweep wick" : "fixed") +
+             " stop too wide for risk setting (" + name + ": " + cfg.riskPct + "% risk allows " + rk.lots + " lots, minimum " +
+             rk.minLot + ").");
+      return;
+    }
   }
   if (cfg.icsMinRr > 0 && Math.abs(tp1 - entry) < cfg.icsMinRr * Math.abs(entry - sl)) {
     icsLog("SKIPPED — below min R:R (" + name + ": TP1 " + fmt(Math.abs(tp1 - entry)) + " away vs SL " +
@@ -3971,16 +4038,19 @@ function icsSignal(eng, bar, idx, ny) {
   });
   cs.entries++;
   cs.lastEntry = icsLastEntry = { dir: side, price: entry, ts: bar.ts, eng: eng.def.id };
+  var hold = cfg.icsAtTp2 === "hold";
   icsLog("ENTRY — " + name + " at " + fmt(entry) + " after " + what + " swept. SL " + fmt(sl) + " (" + slHow + "), TP1 " +
-         fmt(tp1) + ", TP2 " + fmt(tp2) + ". Entries " + cs.entries + "/" + maxE + ".", sell ? "log-sell" : "log-buy");
+         fmt(tp1) + ", TP2 " + fmt(tp2) + (hold ? " (hold and trail: no broker TP)" : "") + ". Entries " + cs.entries + "/" +
+         maxE + ".", sell ? "log-sell" : "log-buy");
   signalCount++;
   signalLog.push({ time: ny.fullLabel, model: "ICC CORRECTION SWEEP", engine: "Engine " + eng.def.id + ": " + eng.def.name,
                    kind: side, entry: entry, sl: sl, tp1: tp1, tp2: tp2, tp3: "", ref: what, bodyPct: "" });
   refreshStatsDisplay();
   beep();
-  submitOrder(null, entry, sl, tp2, "[ICC SWEEP] " + name, {
-    dir: eng.def.dir, comment: BOT_TAG + "-ICS", forceLevels: true,
-    ics: { tp1: tp1, action: cfg.icsTp1Action === "partial" ? "partial" : "be", pct: cfg.icsTp1Pct || 50, done: false }
+  submitOrder(null, entry, sl, hold ? null : tp2, "[ICC SWEEP] " + name, {
+    dir: eng.def.dir, comment: BOT_TAG + "-ICS", forceLevels: true, holdForTarget: hold,
+    ics: { tp1: tp1, tp2: tp2, hold: hold, action: cfg.icsTp1Action === "partial" ? "partial" : "be",
+           pct: cfg.icsTp1Pct || 50, done: false, tp2Done: false }
   });
 }
 
@@ -3996,11 +4066,35 @@ function manageIcsTp1() {
   if (!cfg || !isRunning) return;
   Object.keys(managedOrders).forEach(function (orderId) {
     var m = managedOrders[orderId];
-    if (!m || !m.ics || m.ics.done) return;
+    if (!m || !m.ics) return;
     var order = Framework.Orders.get(orderId);
     if (!order || order.closeTime) return;
     var sell = m.dir === "sell", px = order.closePrice;
-    if (typeof px !== "number" || !(sell ? px <= m.ics.tp1 : px >= m.ics.tp1)) return;
+    if (typeof px !== "number") return;
+    // Hold and trail: at TP2 the trade is not closed; the stop goes to TP1 (the indication
+    // line) and the bot's Auto Trailing takes over from there.
+    if (m.ics.hold && !m.ics.tp2Done && m.ics.tp2 !== null && (sell ? px <= m.ics.tp2 : px >= m.ics.tp2)) {
+      m.ics.tp2Done = true;
+      m.ics.done = true;                     // TP1 is behind it by now
+      m.targetHit = true;                    // hands the trade to Auto Trailing
+      var trailNote = cfg.autoTrailingOn ? "trailing on" : "⚠️ Auto Trailing is OFF — turn it on or manage this trade manually";
+      if (cfg.tradingMode !== "live") { icsLog("TP2 reached on " + orderId + " — holding (Dry Run — no stop moved)."); return; }
+      var better = !order.sl || (sell ? m.ics.tp1 < order.sl : m.ics.tp1 > order.sl);
+      if (!better) { icsLog("TP2 reached — holding, SL already at or past TP1 (" + fmt(order.sl) + "), " + trailNote + "."); return; }
+      Framework.SendOrder({ instrumentId: order.instrumentId, orderId: orderId, tradingAction: FXB.OrderTypes.CHANGE, sl: m.ics.tp1 },
+        function (r) {
+          if (r && r.result && r.result.isOkay) {
+            m.breakevenApplied = true;
+            icsLog("TP2 reached — holding, SL moved to TP1 at " + fmt(m.ics.tp1) + ", " + trailNote + ".");
+          } else {
+            var e2 = "unknown error";
+            try { e2 = Framework.Translation.TranslateError(r.result); } catch (ex) {}
+            icsLog("TP2 reached — moving the SL to TP1 FAILED on " + orderId + ": " + e2 + ". Move it manually.", "log-warn");
+          }
+        });
+      return;
+    }
+    if (m.ics.done || !(sell ? px <= m.ics.tp1 : px >= m.ics.tp1)) return;
     m.ics.done = true;
     if (cfg.tradingMode !== "live") { icsLog("TP1 hit on " + orderId + " (Dry Run — no stop moved)."); return; }
     var profitDist = sell ? (m.entryPrice - px) : (px - m.entryPrice);
@@ -4048,6 +4142,7 @@ function syncModelOptions() {
     document.getElementById(m + "Panel").classList.toggle("shown", isOn);
   });
   document.getElementById("icsSlPipsRow").style.display = document.getElementById("icsSlMode").value === "pips" ? "" : "none";
+  document.getElementById("icsSlBufferRow").style.display = document.getElementById("icsSlMode").value === "pips" ? "none" : "";
   document.getElementById("icsTp1PctRow").style.display = document.getElementById("icsTp1Action").value === "partial" ? "" : "none";
   any = any || document.getElementById("iccOn").checked;
   document.getElementById("iccCycleOpts").classList.toggle("shown", any);
@@ -4247,13 +4342,17 @@ function renderIcsPanel(st, sName) {
     if (el) { el.textContent = v; el.className = "state-value" + (cls ? " " + cls : ""); }
   };
   var tf = entryTfLabel(icsEntryTf()), maxE = Math.max(1, cfg.icsMaxEntries || 2);
-  set("mIcsEntryTf", tf + " (private E1–E6, session levels)", "");
+  set("mIcsEntryTf", tf + " (session levels)", "");
+  set("mIcsSlType", (cfg.icsSlMode === "wick" ? "Sweep wick" : cfg.icsSlMode === "struct" ? "Structure swing" : "Fixed " + cfg.icsSlPips + " pips") +
+      (cfg.icsSlMode !== "pips" && cfg.icsSlBuffer > 0 ? " + " + cfg.icsSlBuffer + " pips" : "") +
+      (cfg.icsAtTp2 === "hold" ? "  ·  hold and trail at TP2" : ""), "");
   var lbl = document.getElementById("mIcsNtzLabel");
   if (lbl) lbl.textContent = ntzLabel(st);
   set("mIcsLast", icsLastEntry ? icsLastEntry.dir + " @ " + fmt(icsLastEntry.price) + " (E" + icsLastEntry.eng + ")  ·  " +
       nyParts(icsLastEntry.ts).fullLabel : "none yet", icsLastEntry ? "" : "muted");
   if (!st) { set("mIcsPhase", feedWaitText(), "muted"); set("mIcsEngine", "—", "muted"); return; }
   var bull = st.dir === "buy", cs = st.dir ? icsCycleState(st) : null, side = bull ? "BUY" : "SELL";
+  set("mIcsActive", st.dir ? (bull ? "E1 (BUY)" : "E4 (SELL)") : "E1 (BUY) / E4 (SELL) — waiting for a break", st.dir ? (bull ? "up" : "down") : "muted");
   set("mIcsNtz", st.lockHigh !== null ? fmt(st.lockHigh) + " / " + fmt(st.lockLow) : "pending", st.lockHigh !== null ? "" : "muted");
   var open = !!icsWindow(), closed = st.dir && st.icsArmTs !== null && st.phase === "CONTINUATION";
   var ph = phaseView(st.dir ? st.phase : "WAITING");
@@ -4267,9 +4366,14 @@ function renderIcsPanel(st, sName) {
       : st.dir ? "WAITING — for a " + sName + " close back inside the NTZ"
       : "DORMANT — waiting for an indication", open ? (bull ? "up" : "down") : "pending");
   set("mIcsBlocked", cs ? String(cs.blocked) + " this cycle" : "0", cs && cs.blocked ? "pending" : "muted");
-  // TP1 / TP2 of the open Correction Sweep trade, if any.
-  var m = null;
-  Object.keys(managedOrders).forEach(function (id) { if (managedOrders[id] && managedOrders[id].ics) m = managedOrders[id]; });
+  // TP1 / TP2 of the open Correction Sweep trade, if any; a trade held past TP2 shows as such.
+  var m = null, mid = null;
+  Object.keys(managedOrders).forEach(function (id) { if (managedOrders[id] && managedOrders[id].ics) { m = managedOrders[id]; mid = id; } });
+  if (m && m.ics.tp2Done) {
+    var ho = null;
+    try { ho = Framework.Orders.get(mid); } catch (e) {}
+    set("mIcsEngine", "HOLDING — TRAILING  ·  SL " + (ho && ho.sl ? fmt(ho.sl) : "—"), m.dir === "buy" ? "up" : "down");
+  }
   ["mIcsTp1Box", "mIcsTp2Box"].forEach(function (id) {
     var b = document.getElementById(id);
     if (b) b.style.display = m ? "" : "none";
@@ -4277,7 +4381,9 @@ function renderIcsPanel(st, sName) {
   if (m) {
     var px = livePrice(), dist = function (lvl) { return px === null || lvl === null ? "" : "  ·  " + tpDistanceText(lvl - px); };
     set("mIcsTp1", fmt(m.ics.tp1) + (m.ics.done ? "  ✓ hit — at breakeven" : dist(m.ics.tp1)), m.ics.done ? "ph-done" : "");
-    set("mIcsTp2", m.tpPrice !== null && m.tpPrice !== undefined ? fmt(m.tpPrice) + dist(m.tpPrice) : "—", "");
+    var t2 = m.ics.tp2 !== undefined && m.ics.tp2 !== null ? m.ics.tp2 : m.tpPrice;
+    set("mIcsTp2", t2 !== null && t2 !== undefined ? fmt(t2) + (m.ics.tp2Done ? "  ✓ reached — holding" : dist(t2) +
+        (m.ics.hold ? "  (hold and trail)" : "")) : "—", m.ics.tp2Done ? "ph-done" : "");
   }
 }
 
@@ -5870,7 +5976,7 @@ var FIELD_IDS = ["instrumentId","timeframe","tradingMode","accountSizeSelect","s
   "emaFilterOn","emaTimeframe","trendEmaLen",
   "iccOn","iccSwingStrength","iccSwingSource",
   "gpsModelOn","gpsModelEntryTf","gpsModelMaxEntries","gpsModelSlMode","gpsModelSlPips","gpsModelVolOn","gpsModelVolLookback","gpsModelVolMult","gpsModelAlign","gpsModelTrail",
-  "icsOn","icsEntryTf","icsMaxEntries","icsSlMode","icsSlPips","icsTp1Action","icsTp1Pct","icsMinRr",
+  "icsOn","icsEntryTf","icsMaxEntries","icsSlMode","icsSlPips","icsSlBuffer","icsTp1Action","icsTp1Pct","icsAtTp2","icsMinRr",
   "iccModelOn","iccModelAlign","iccModelAggressive","iccModelTpStruct","iccModelSlMode","iccModelTrail","iccStructTf","iccMaxWait","iccPauseOpposite","iccAutoClose",
   "enableBuys","enableSells","adoptExisting","adoptOnlyTagged",
   "sessWindowOn","sessWindowStart","sessWindowStop","sessWindowTz","sessWindowFlatten",
@@ -6012,7 +6118,10 @@ function readConfig() {
     icsOn: chk("icsOn"),
     icsEntryTf: +document.getElementById("icsEntryTf").value === 60 ? 60 : 300,
     icsMaxEntries: Math.max(1, Math.round(num("icsMaxEntries", 2))),
-    icsSlMode: document.getElementById("icsSlMode").value === "wick" ? "wick" : "pips",
+    icsSlMode: ["wick", "struct"].indexOf(document.getElementById("icsSlMode").value) >= 0
+      ? document.getElementById("icsSlMode").value : "pips",
+    icsSlBuffer: Math.max(0, num("icsSlBuffer", 0)),
+    icsAtTp2: document.getElementById("icsAtTp2").value === "hold" ? "hold" : "close",
     icsSlPips: Math.max(1, num("icsSlPips", 100)),
     icsTp1Action: document.getElementById("icsTp1Action").value === "partial" ? "partial" : "be",
     icsTp1Pct: Math.min(95, Math.max(5, num("icsTp1Pct", 50))),
@@ -6212,7 +6321,7 @@ function startBot() {
     log("All standard GPS engines are off — running the ICC entry model(s) on their own.", "log-info");
   }
   if (willRun.length && cfg.icsOn) {
-    log("ℹ️ The ICC Correction Sweep Entry runs its own private copy of E1–E6; the standard engines you have " +
+    log("ℹ️ The ICC Correction Sweep Entry runs its own private copy of E1 / E4; the standard engines you have " +
         "on still trade their own signals as before. Switch them off if you only want the sweep entries.", "log-info");
   }
   if (willRun.length && cfg.gpsModelOn) {
@@ -6363,8 +6472,10 @@ function startBot() {
           : "structure TF close entry" + (cfg.iccModelAlign ? ", alignment" : "")) +
           ", SL " + (cfg.iccModelAggressive ? "inside 1H swing range" : cfg.iccModelSlMode) +
           (cfg.iccModelTrail ? ", trail after TP" : "") + ")" : "off") +
-        "  ·  ICC Correction Sweep " + (cfg.icsOn ? "ON (private E1–E6 on " + entryTfLabel(icsEntryTf()) + ", session levels, max " +
-          cfg.icsMaxEntries + " entries, SL " + (cfg.icsSlMode === "wick" ? "sweep wick" : cfg.icsSlPips + " pips") +
+        "  ·  ICC Correction Sweep " + (cfg.icsOn ? "ON (E1 buys / E4 sells on " + entryTfLabel(icsEntryTf()) + ", session levels, max " +
+          cfg.icsMaxEntries + " entries, SL " + (cfg.icsSlMode === "wick" ? "sweep wick" : cfg.icsSlMode === "struct"
+            ? "structure swing" : cfg.icsSlPips + " pips") + (cfg.icsSlMode !== "pips" && cfg.icsSlBuffer > 0 ? " + " + cfg.icsSlBuffer + "p buffer" : "") +
+          (cfg.icsAtTp2 === "hold" ? ", hold and trail at TP2" : "") +
           ", TP1 " + (cfg.icsTp1Action === "partial" ? "close " + cfg.icsTp1Pct + "% + breakeven" : "breakeven") +
           (cfg.icsMinRr > 0 ? ", min R:R " + cfg.icsMinRr : "") + ")" : "off") +
         "  ·  swings " + cfg.iccSwingStrength + " bars, " + cfg.iccSwingSource,
@@ -6382,8 +6493,9 @@ function startBot() {
     emaDefaultNotice = false;
   }
 
-  if (((cfg.gpsModelOn && cfg.gpsModelTrail) || (cfg.iccModelOn && cfg.iccModelTrail)) && !cfg.autoTrailingOn) {
-    log("Trail after TP is ON for an entry model, but Auto Trailing is OFF. Those trades are sent with no TP " +
+  if (((cfg.gpsModelOn && cfg.gpsModelTrail) || (cfg.iccModelOn && cfg.iccModelTrail) || (cfg.icsOn && cfg.icsAtTp2 === "hold")) &&
+      !cfg.autoTrailingOn) {
+    log("Trail after TP / Hold and trail is ON for an entry model, but Auto Trailing is OFF. Those trades are sent with no TP " +
         "and nothing will trail them past the target — turn Auto Trailing on.", "log-warn");
   }
 
@@ -6527,7 +6639,7 @@ Framework.OnLoad = function () {
     if (zm) zm.addEventListener("change", syncZoneLabels);
   });
   syncZoneLabels();
-  ["gpsModelOn", "iccModelOn", "iccOn", "gpsModelSlMode", "gpsModelVolOn", "icsOn", "icsSlMode", "icsTp1Action"].forEach(function (id) {
+  ["gpsModelOn", "iccModelOn", "iccOn", "gpsModelSlMode", "gpsModelVolOn", "icsOn", "icsSlMode", "icsTp1Action", "icsAtTp2"].forEach(function (id) {
     document.getElementById(id).addEventListener("change", syncModelOptions);
   });
   syncModelOptions();

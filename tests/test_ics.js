@@ -215,6 +215,86 @@ function tp1Sandbox(over, orderOver) {
   check("4: panel — after continuation: window closed, managing trades", /^WINDOW CLOSED — managing open trades/.test(t("mIcsEngine")), t("mIcsEngine"));
 }
 
+// ---------------------------------------------------------------- 6: adjustments (one engine per side, SL, hold)
+{
+  const sb = sandbox();
+  check("6: only E1 (buys) and E4 (sells) run in this mode", sb.icsEngines.map((e) => e.def.id).join(",") === "1,4");
+  check("6: E4 is on session levels here too", sb.icsEngines[1].c.refMethod === "session");
+}
+{
+  // The same sweep again (e.g. the engine conditions show up on a later candle): skipped and logged.
+  const sb = run(sandbox(), {});
+  const { bars } = series(300e3);
+  const k = bars.length - 2, b = bars[k];
+  sb.icsClock = () => b.ts + 301e3;
+  sb.icsSignal(sb.icsEngines[0], b, 1, sb.nyParts(b.ts));
+  check("6: a second signal off the same sweep: SKIPPED - sweep already traded, no second order", sb.__orders.length === 1 &&
+    ics(sb).some((l) => /SKIPPED — sweep already traded \(E1 BUY off the ASIA session low 2000\.00\)/.test(l)));
+}
+{
+  const sb = run(sandbox({ icsSlMode: "struct", icsSlBuffer: 5 }), { lockLoWick: 1985 });
+  const o = sb.__orders[0];
+  check("6: SL type Structure swing = below the NTZ low wick (1985) minus the 5-pip buffer = 1984.5 (195 pips)",
+    !!o && o.sl.pips === 195 && ics(sb).some((l) => /SL 1984\.50 \(structure swing \(NTZ low wick\) \+ 5 pips buffer\)/.test(l)),
+    o && JSON.stringify(o.sl));
+}
+{
+  const sb = run(sandbox({ icsSlMode: "wick", icsSlBuffer: 5 }), {});
+  check("6: the buffer also applies to the sweep wick (1999 - 0.5 = 1998.5: 55 pips)", sb.__orders[0] && sb.__orders[0].sl.pips === 55,
+    sb.__orders[0] && JSON.stringify(sb.__orders[0].sl));
+}
+{
+  const sb = run(sandbox({ icsSlMode: "struct", sizingMode: "risk", riskPct: 0.01 }), { lockLoWick: 1985 });
+  check("6: Risk % with a structure stop too wide for the minimum lot: SKIPPED, never rounded up", sb.__orders.length === 0 &&
+    ics(sb).some((l) => /SKIPPED — structure stop too wide for risk setting \(E1 BUY: 0\.01% risk allows 0 lots, minimum 0\.01\)/.test(l)));
+  const sb2 = run(sandbox({ icsSlMode: "struct", sizingMode: "risk", riskPct: 1 }), { lockLoWick: 1985 });
+  check("6: with enough risk the lot size just shrinks (1% of 10,000 over a 19 point stop = 0.05)",
+    sb2.__orders.length === 1 && sb2.__orders[0].volume.lots === 0.05, sb2.__orders[0] && sb2.__orders[0].volume.lots);
+}
+{
+  const sb = run(sandbox({ icsAtTp2: "hold" }), {});
+  const o = sb.__orders[0], q = sb.pendingManagement[0];
+  check("6: Hold and trail: the order goes out with NO broker TP", !!o && o.tp === undefined && o.sl && o.sl.pips === 100);
+  check("6: and is held for TP2 (Auto Trailing waits until then)", q && q.holdForTarget === true && q.ics.hold === true && q.ics.tp2 === 2100);
+}
+{
+  const sb = tp1Sandbox({ autoTrailingOn: true }, { closePrice: 2100.5, sl: 2004.1 });
+  Object.assign(sb.managedOrders["77"], { holdForTarget: true, targetHit: false });
+  Object.assign(sb.managedOrders["77"].ics, { tp2: 2100, hold: true, done: true, tp2Done: false });
+  sb.manageIcsTp1();
+  const ch = sb.__orders.find((o) => o.tradingAction === "CHANGE");
+  check("6: TP2 touched with Hold: not closed, SL moved to TP1 (2050)", !!ch && ch.sl === 2050 &&
+    !sb.__orders.some((o) => o.tradingAction === "CLOSE"));
+  check("6: logged, and handed to Auto Trailing", sb.managedOrders["77"].targetHit === true &&
+    sb.__logLines.some((l) => /TP2 reached — holding, SL moved to TP1 at 2050\.00, trailing on\./.test(l)));
+  sb.engines = []; sb.iccCycle = cycle({ phase: "CONTINUATION" });
+  sb.renderModelPanels();
+  check("6: panel — HOLDING - TRAILING with the current SL", /^HOLDING — TRAILING  ·  SL 2004\.10$/.test(sb.document.getElementById("mIcsEngine").textContent),
+    sb.document.getElementById("mIcsEngine").textContent);
+}
+{
+  // After a refresh: an open GPSBOT-ICS trade counts toward Max entries, and the levels this
+  // window already swept are treated as traded.
+  const sb = sandbox({ icsMaxEntries: 2 });
+  sb.Framework.Orders = { forEach(cb) { cb({ orderId: "5", instrumentId: "XAU/USD", orderType: "BUY", comment: "GPSBOT-ICS" }); }, get: () => null };
+  const { bars } = series(300e3);
+  sb.iccCycle = cycle({});
+  sb.icsStore = { length: bars.length + 1, GetCandle(i) { return i === 0 ? bars[bars.length - 1] : bars[bars.length - i] || null; } };
+  sb.icsClock = () => bars[bars.length - 2].ts + 301e3;
+  sb.processIcsBars();
+  check("6: restart: the open ICS trade counts as an entry", sb.icsState && sb.icsState.entries === 1);
+  sb.icsSignal(sb.icsEngines[0], bars[bars.length - 2], 1, sb.nyParts(bars[bars.length - 2].ts));
+  check("6: restart: the sweep already in this window is not traded again", sb.__orders.length === 0 &&
+    ics(sb).some((l) => /SKIPPED — sweep already traded/.test(l)));
+}
+{
+  const sb = run(sandbox({ icsSlMode: "struct", icsSlBuffer: 5 }), {});
+  sb.engines = []; sb.renderModelPanels();
+  const t = (id) => sb.document.getElementById(id).textContent;
+  check("6: panel — active engine E1 (BUY) and the SL type", t("mIcsActive") === "E1 (BUY)" && t("mIcsSlType") === "Structure swing + 5 pips",
+    t("mIcsActive") + " | " + t("mIcsSlType"));
+}
+
 // ---------------------------------------------------------------- 5: the window on the shared cycle
 const H1 = 3600e3, H4 = 4 * H1, END = Math.floor(Date.now() / H1) * H1;
 function ramp(closes4) {
